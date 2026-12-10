@@ -1,0 +1,111 @@
+# 存储集群多池 LUN 工作台 —— 四容器整套编排
+#   workbench  网页工作台 + 换库编排（宿主 http://localhost:${WORKBENCH_HOST_PORT:-8080}）
+#   old-db     旧状态库（初始活动库，宿主调试口 ${OLD_DB_HOST_PORT:-18081}）
+#   new-db     新状态库（换库目标，宿主调试口 ${NEW_DB_HOST_PORT:-18082}）
+#   stress     并发压测端 + 回执报告服务（宿主 http://localhost:${STRESS_HOST_PORT:-19090}）
+# 全部服务仅用 Python 标准库，镜像构建期不访问 pip，运行期不依赖任何外部服务。
+
+x-state-db-build: &state-db-build
+  context: ./services/state-db
+  dockerfile: Dockerfile
+
+# 容器内健康检查统一绕过代理访问 127.0.0.1
+x-healthcheck-db: &healthcheck-db
+  test: ["CMD", "python", "-c", "import urllib.request as u,sys; o=u.build_opener(u.ProxyHandler({})); r=o.open('http://127.0.0.1:8080/api/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 2s
+
+x-healthcheck-wb: &healthcheck-wb
+  test: ["CMD", "python", "-c", "import urllib.request as u,sys; o=u.build_opener(u.ProxyHandler({})); r=o.open('http://127.0.0.1:8080/api/health',timeout=3); sys.exit(0 if r.status==200 else 1)"]
+  interval: 5s
+  timeout: 3s
+  retries: 12
+  start_period: 3s
+
+services:
+  old-db:
+    build: *state-db-build
+    image: storage-state-db:latest
+    container_name: storage-old-db
+    environment:
+      STATE_DB_NAME: old
+      STATE_DB_PORT: "8080"
+      STATE_DATA_DIR: /data
+      STATE_POOLS: '[{"id":"pool-ssd","total_mib":16384},{"id":"pool-hdd","total_mib":32768},{"id":"pool-nvme","total_mib":8192}]'
+    volumes:
+      - old-data:/data
+    ports:
+      - "${OLD_DB_HOST_PORT:-18081}:8080"
+    networks: [storage-net]
+    restart: unless-stopped
+    healthcheck: *healthcheck-db
+
+  new-db:
+    build: *state-db-build
+    image: storage-state-db:latest
+    container_name: storage-new-db
+    environment:
+      STATE_DB_NAME: new
+      STATE_DB_PORT: "8080"
+      STATE_DATA_DIR: /data
+      STATE_POOLS: '[{"id":"pool-ssd","total_mib":16384},{"id":"pool-hdd","total_mib":32768},{"id":"pool-nvme","total_mib":8192}]'
+    volumes:
+      - new-data:/data
+    ports:
+      - "${NEW_DB_HOST_PORT:-18082}:8080"
+    networks: [storage-net]
+    restart: unless-stopped
+    healthcheck: *healthcheck-db
+
+  workbench:
+    build: ./services/workbench
+    image: storage-workbench:latest
+    container_name: storage-workbench
+    environment:
+      WORKBENCH_PORT: "8080"
+      WORKBENCH_DATA_DIR: /data
+      OLD_DB_URL: http://old-db:8080
+      NEW_DB_URL: http://new-db:8080
+      STRESS_REPORT_URL: http://stress:9090
+    volumes:
+      - workbench-data:/data
+    ports:
+      - "${WORKBENCH_HOST_PORT:-8080}:8080"
+    networks: [storage-net]
+    depends_on:
+      old-db:
+        condition: service_healthy
+      new-db:
+        condition: service_healthy
+    restart: unless-stopped
+    healthcheck: *healthcheck-wb
+
+  stress:
+    build: ./services/stress
+    image: storage-stress:latest
+    container_name: storage-stress
+    environment:
+      WORKBENCH_URL: http://workbench:8080
+      REPORT_PORT: "9090"
+      WORKERS: "${STRESS_WORKERS:-12}"
+      DURATION_SEC: "${STRESS_DURATION_SEC:-600}"
+      RUN_ID: "${RUN_ID:-}"
+      STRESS_POOLS: '["pool-ssd","pool-hdd","pool-nvme"]'
+    ports:
+      - "${STRESS_HOST_PORT:-19090}:9090"
+    networks: [storage-net]
+    depends_on:
+      workbench:
+        condition: service_healthy
+    restart: unless-stopped
+
+networks:
+  storage-net:
+    driver: bridge
+
+volumes:
+  old-data:
+  new-data:
+  workbench-data:

@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>存储集群多池 LUN 工作台</title>
+<link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+<header class="topbar">
+  <div class="brand">
+    <div class="logo">⛁</div>
+    <div>
+      <h1>存储集群 · 多池 LUN 容量与主机绑定工作台</h1>
+      <p class="subtitle">不停写更换后端状态库 · 请求号幂等 · 版号乐观并发 · 容量恒等校验</p>
+    </div>
+  </div>
+  <div class="topbadges">
+    <div id="activeBadge" class="badge badge-active">活动库：加载中…</div>
+    <div id="wbHealth" class="badge badge-ok">工作台在线</div>
+  </div>
+</header>
+
+<main class="layout">
+  <!-- 状态卡片 -->
+  <section class="cards" id="statusCards">
+    <div class="card stat">
+      <div class="stat-label">当前活动状态库</div>
+      <div class="stat-value" id="stActive">—</div>
+      <div class="stat-sub" id="stActiveUrl">—</div>
+    </div>
+    <div class="card stat">
+      <div class="stat-label">活动库探测耗时（EMA）</div>
+      <div class="stat-value"><span id="stLatency">—</span><small> ms</small></div>
+      <div class="stat-sub" id="stLatencyDetail">—</div>
+    </div>
+    <div class="card stat">
+      <div class="stat-label">旧状态库容器</div>
+      <div class="stat-value"><span id="oldDot" class="dot dot-unk"></span> <span id="stOld">—</span></div>
+      <div class="stat-sub" id="stOldLat">—</div>
+    </div>
+    <div class="card stat">
+      <div class="stat-label">新状态库容器</div>
+      <div class="stat-value"><span id="newDot" class="dot dot-unk"></span> <span id="stNew">—</span></div>
+      <div class="stat-sub" id="stNewLat">—</div>
+    </div>
+    <div class="card stat">
+      <div class="stat-label">并发压测端</div>
+      <div class="stat-value"><span id="stressDot" class="dot dot-unk"></span> <span id="stStress">—</span></div>
+      <div class="stat-sub" id="stStressSub">—</div>
+    </div>
+    <div class="card stat">
+      <div class="stat-label">卷统计（未删 / 已删）</div>
+      <div class="stat-value"><span id="stLiveVols">0</span> / <span id="stDelVols">0</span></div>
+      <div class="stat-sub">全局递增卷号，删除不复用</div>
+    </div>
+  </section>
+
+  <div class="grid-2">
+    <!-- 换库面板 -->
+    <section class="panel" id="switchPanel">
+      <div class="panel-head">
+        <h2>🔄 在线换库（旧库 → 新库，写不中断）</h2>
+        <span id="switchStatusPill" class="pill pill-idle">空闲</span>
+      </div>
+      <p class="hint">
+        换库期间压测与页面写请求继续发往工作台；工作台先把旧库全部历史请求与卷状态
+        按原请求号重放到新库，再在写闸门内最后追平、比对状态指纹并原子切换。
+        新库不可达或中途取消都会<strong>留用旧库</strong>。切换完成后可停止旧库容器，
+        原未删卷仍按新版号流转、已删卷不重现、旧请求号仍有效。
+      </p>
+      <div class="progress-wrap">
+        <div class="progress"><div id="switchBar" class="progress-bar" style="width:0%"></div></div>
+        <div class="progress-meta">
+          <span id="switchPhase">尚未发起</span>
+          <span id="switchCount">0 / 0 条</span>
+        </div>
+      </div>
+      <div class="btn-row">
+        <button id="btnSwitchStart" class="btn btn-primary">发起换库（切换到新状态库）</button>
+        <button id="btnSwitchCancel" class="btn btn-warn" disabled>取消换库（留用旧库）</button>
+        <button id="btnSwitchRefresh" class="btn btn-ghost">刷新状态</button>
+      </div>
+      <div id="switchMsg" class="switch-msg"></div>
+      <pre id="switchLog" class="console"></pre>
+    </section>
+
+    <!-- 核对面板 -->
+    <section class="panel" id="verifyPanel">
+      <div class="panel-head">
+        <h2>✅ 库内状态 × 压测确认回执 核对</h2>
+        <button id="btnVerify" class="btn btn-primary">立即核对</button>
+      </div>
+      <div id="verifyResult" class="verify-empty">点击“立即核对”，将拉取压测端全部确认回执，
+        与活动库请求日志、卷/池状态逐项比对，并独立重算容量不变量。</div>
+    </section>
+  </div>
+
+  <!-- 池容量 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>🗂️ 多池容量明细</h2>
+      <span class="hint-inline">各池已用容量 = 该池所有未删卷 MiB 之和，且恒不超过总额</span>
+    </div>
+    <div id="poolCards" class="pool-cards"></div>
+  </section>
+
+  <!-- 管卷 -->
+  <section class="panel">
+    <div class="panel-head">
+      <h2>📀 LUN 卷管理</h2>
+      <div class="filters">
+        <label>池：
+          <select id="filterPool"><option value="">全部</option></select>
+        </label>
+        <label><input type="checkbox" id="filterDeleted"> 显示已删除卷（墓碑）</label>
+        <button id="btnRefreshVols" class="btn btn-ghost">刷新</button>
+      </div>
+    </div>
+
+    <form id="createForm" class="create-form">
+      <strong>按池申请新卷：</strong>
+      <label>存储池
+        <select id="createPool" required></select>
+      </label>
+      <label>容量 MiB（正整数）
+        <input id="createSize" type="number" min="1" step="1" value="256" required>
+      </label>
+      <button class="btn btn-primary" type="submit">申请卷（卷号自 1 递增 · 版号 1）</button>
+      <span class="hint-inline">超池余量将被拒绝且不占用卷号；请求号自动生成</span>
+    </form>
+
+    <div class="table-wrap">
+      <table class="vol-table">
+        <thead>
+          <tr>
+            <th>卷号</th><th>存储池</th><th>容量 MiB</th><th>当前版号</th>
+            <th>绑定主机</th><th>状态</th><th class="col-actions">管理操作（凭当前版号）</th>
+          </tr>
+        </thead>
+        <tbody id="volTbody">
+          <tr><td colspan="7" class="table-empty">加载中…</td></tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- 运维指引 -->
+  <section class="panel">
+    <div class="panel-head"><h2>🧭 端到端演练与部署</h2></div>
+    <div class="ops-grid">
+      <div>
+        <h3>Docker Compose 一键启动</h3>
+        <pre class="console">docker compose up -d --build
+# 工作台 http://localhost:8080
+# 旧库调试口 http://localhost:18081  新库 http://localhost:18082
+# 压测报告 http://localhost:19090/api/summary</pre>
+      </div>
+      <div>
+        <h3>换库 + 停旧库 + 自动核对</h3>
+        <pre class="console">bash scripts/e2e-check.sh        # 自动：换库→停 old-db→续操作→核对
+# 或手动：
+curl -X POST localhost:8080/api/switch/start -H 'Content-Type: application/json' -d '{"target":"new"}'
+docker compose stop old-db
+curl 'localhost:8080/api/verify' | python3 -m json.tool</pre>
+      </div>
+    </div>
+  </section>
+
+  <footer class="footer">
+    存储集群多池 LUN 工作台 · 工作台 / 旧状态库 / 新状态库 / 压测端均为独立容器 ·
+    仅依赖 Python 标准库，镜像可离线构建
+  </footer>
+</main>
+
+<div id="toastHost" class="toast-host"></div>
+<script src="/app.js"></script>
+</body>
+</html>
