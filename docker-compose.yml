@@ -91,6 +91,7 @@ services:
       REPORT_PORT: "9090"
       WORKERS: "${STRESS_WORKERS:-12}"
       DURATION_SEC: "${STRESS_DURATION_SEC:-600}"
+      TOTAL_OPS: "${STRESS_TOTAL_OPS:-0}"
       RUN_ID: "${RUN_ID:-}"
       STRESS_POOLS: '["pool-ssd","pool-hdd","pool-nvme"]'
     ports:

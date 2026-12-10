@@ -17,24 +17,38 @@
 仅使用 Python 标准库。
 """
 
+import hashlib
+import http.client
 import json
 import os
 import random
+import socket
 import threading
 import time
 import urllib.error
 import urllib.request
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse
 
 WORKBENCH_URL = os.environ.get("WORKBENCH_URL", "http://workbench:8080").rstrip("/")
 REPORT_HOST = os.environ.get("REPORT_HOST", "0.0.0.0")
 REPORT_PORT = int(os.environ.get("REPORT_PORT", "9090"))
 WORKERS = int(os.environ.get("WORKERS", "12"))
 DURATION_SEC = int(os.environ.get("DURATION_SEC", "600"))
+# TOTAL_OPS>0 时：所有 worker 合计恰好提交 TOTAL_OPS 笔（含重送/冲突）后停止，
+# 用于精确复现“24 路 6000 笔”验收；0 表示按 DURATION_SEC 持续混跑。
+TOTAL_OPS = int(os.environ.get("TOTAL_OPS", "0"))
 RUN_ID = os.environ.get("RUN_ID", "").strip() or f"run-{int(time.time())}-{uuid.uuid4().hex[:8]}"
 
 DEFAULT_POOLS = ["pool-ssd", "pool-hdd", "pool-nvme"]
+
+
+def fingerprint(obj):
+    """与状态库/工作台一致的规范化指纹。"""
+    canon = json.dumps(obj, sort_keys=True, separators=(",", ":"),
+                       ensure_ascii=False)
+    return hashlib.sha256(canon.encode("utf-8")).hexdigest()
 
 
 def load_pools():
@@ -51,7 +65,7 @@ def load_pools():
 POOLS = load_pools()
 
 STOP_EVENT = threading.Event()
-REPORT_LOCK = threading.Lock()
+REPORT_LOCK = threading.RLock()  # 报告快照与统计可能在同一持锁段内复用
 
 # 访问工作台走容器内网/本机，绕过环境代理
 OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -64,6 +78,7 @@ def new_stats():
         "by_op": {}, "by_code": {},
         "resend_sent": 0, "resend_ok": 0, "resend_mismatch": 0,
         "conflict_probes": 0, "conflict_expected": 0,
+        "lat_count": 0, "lat_sum_ms": 0.0, "lat_max_ms": 0.0,
     }
 
 
@@ -72,12 +87,40 @@ REPORT = {
     "started_at": time.time(),
     "duration_sec": DURATION_SEC,
     "workers": WORKERS,
+    "total_ops": TOTAL_OPS,
     "pools": POOLS,
     "running": True,
     "stop_requested": False,
     "stats": new_stats(),
     "records": [],
 }
+
+# TOTAL_OPS 固定笔数模式的全局剩余计数
+OPS_COUNTER = {"remaining": TOTAL_OPS, "lock": threading.Lock()}
+
+
+def take_op_slot():
+    if TOTAL_OPS <= 0:
+        return True
+    with OPS_COUNTER["lock"]:
+        if OPS_COUNTER["remaining"] <= 0:
+            return False
+        OPS_COUNTER["remaining"] -= 1
+        return True
+
+
+def bump(key, n=1):
+    with REPORT_LOCK:
+        REPORT["stats"][key] = REPORT["stats"].get(key, 0) + n
+
+
+def bump_latency(ms):
+    with REPORT_LOCK:
+        st = REPORT["stats"]
+        st["lat_count"] += 1
+        st["lat_sum_ms"] += ms
+        if ms > st["lat_max_ms"]:
+            st["lat_max_ms"] = round(ms, 2)
 
 
 def bump(key, n=1):
@@ -97,42 +140,81 @@ def add_record(rec):
 
 
 # --------------------------------------------------------------------------- #
-# HTTP 发送（带同号重试）
+# HTTP 发送（每 worker 线程一条 keep-alive 连接 + 同号重试）
 # --------------------------------------------------------------------------- #
 
+_WB_PARSED = urlparse(WORKBENCH_URL)
+_WB_HOST = _WB_PARSED.hostname
+_WB_PORT = _WB_PARSED.port or (443 if _WB_PARSED.scheme == "https" else 80)
+_WB_PATH = _WB_PARSED.path.rstrip("/") or ""
+_TLS = threading.local()
+
+
+def _thread_conn(timeout=20):
+    conn = getattr(_TLS, "conn", None)
+    if conn is None:
+        cls = http.client.HTTPSConnection if _WB_PARSED.scheme == "https" \
+            else http.client.HTTPConnection
+        conn = cls(_WB_HOST, _WB_PORT, timeout=timeout)
+        conn.connect()
+        try:
+            conn.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
+        _TLS.conn = conn
+    return conn
+
+
+def _drop_conn():
+    conn = getattr(_TLS, "conn", None)
+    if conn is not None:
+        try:
+            conn.close()
+        except Exception:
+            pass
+    _TLS.conn = None
+
+
 def send_write(body, max_attempts=3, timeout=20):
-    """返回 (status, resp_obj, attempts)。传输层彻底失败时 status=0。"""
+    """返回 (status, resp_obj, attempts, elapsed_ms)。传输层彻底失败 status=0。"""
     data = json.dumps(body, ensure_ascii=False).encode("utf-8")
     last_status = 0
-    last_resp = None
+    last_resp = {"_transport_error": "no attempt"}
+    t_start = time.perf_counter()
     for attempt in range(1, max_attempts + 1):
-        req = urllib.request.Request(
-            WORKBENCH_URL + "/api/write", data=data, method="POST",
-            headers={"Content-Type": "application/json; charset=utf-8",
-                     "Accept": "application/json"})
         try:
-            with OPENER.open(req, timeout=timeout) as resp:
-                text = resp.read().decode("utf-8")
-                status = resp.status
-                try:
-                    obj = json.loads(text)
-                except Exception:
-                    obj = {"_raw": text}
-                return status, obj, attempt
-        except urllib.error.HTTPError as exc:
-            text = exc.read().decode("utf-8", errors="replace")
+            conn = _thread_conn(timeout)
+            conn.request("POST", _WB_PATH + "/api/write", body=data, headers={
+                "Content-Type": "application/json; charset=utf-8",
+                "Accept": "application/json"})
+            resp = conn.getresponse()
+            text = resp.read().decode("utf-8")
+            status = resp.status
             try:
                 obj = json.loads(text)
             except Exception:
                 obj = {"_raw": text}
-            return exc.code, obj, attempt  # 业务/引擎回执，不重试
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+            # 连接若被对端关闭则丢弃，下轮重建
+            if getattr(resp, "will_close", False):
+                _drop_conn()
+            # 4xx 是确定的业务/引擎回执（含 409/404 等），不重试；
+            # 502/503/504 表示工作台到活动库的传输层失败（请求可能已落库、
+            # 也可能未达库），用同一 request_id 重试是幂等安全的：
+            # 若首次已提交，库内同号同参直接返回原回执。
+            if status in (502, 503, 504) and attempt < max_attempts:
+                bump("retries")
+                time.sleep(min(0.2 * attempt, 1.0))
+                continue
+            return status, obj, attempt, (time.perf_counter() - t_start) * 1000
+        except (http.client.HTTPException, OSError, TimeoutError,
+                urllib.error.URLError) as exc:
+            _drop_conn()
             last_status = 0
-            last_resp = {"_transport_error": str(exc)}
+            last_resp = {"_transport_error": f"{type(exc).__name__}: {exc}"}
             if attempt < max_attempts:
                 bump("retries")
                 time.sleep(min(0.2 * attempt, 1.0))
-    return last_status, last_resp, max_attempts
+    return last_status, last_resp, max_attempts, (time.perf_counter() - t_start) * 1000
 
 
 def get_json(path, timeout=10):
@@ -167,7 +249,7 @@ class Worker(threading.Thread):
         self.counter += 1
         return f"{RUN_ID}-w{self.wid}-{self.counter:06d}"
 
-    def record(self, kind, body, status, resp):
+    def record(self, kind, body, status, resp, ms=0.0):
         code = outcome_code(status, resp)
         rec = {
             "rid": body.get("request_id"),
@@ -177,6 +259,9 @@ class Worker(threading.Thread):
             "status": status,
             "code": code,
             "resp": resp,
+            "fp": fingerprint(body or {}),
+            "rfp": fingerprint(resp if resp is not None else {}),
+            "ms": round(ms, 2),
             "ts": round(time.time() - REPORT["started_at"], 3),
             "worker": self.wid,
         }
@@ -184,6 +269,8 @@ class Worker(threading.Thread):
         bump("sends")
         bump_dict("by_op", str(body.get("op")))
         bump_dict("by_code", code)
+        if ms:
+            bump_latency(ms)
         if status == 0:
             bump("transport_error_final")
         elif 200 <= status < 300 and isinstance(resp, dict) and resp.get("ok"):
@@ -199,8 +286,8 @@ class Worker(threading.Thread):
         size = self.rng.choice([32, 64, 64, 128, 128, 256, 256, 512])
         body = {"request_id": self.rid(), "op": "create",
                 "pool": pool, "size_mib": size}
-        status, resp, _ = send_write(body)
-        code = self.record("op", body, status, resp)
+        status, resp, _, ms = send_write(body)
+        code = self.record("op", body, status, resp, ms)
         if status == 200 and isinstance(resp, dict) and resp.get("ok"):
             r = resp["receipt"]
             vid = r["volume_id"]
@@ -221,8 +308,8 @@ class Worker(threading.Thread):
         body = {"request_id": self.rid(), "op": "resize",
                 "volume_id": self._vid_of(vol), "version": vol["ver"],
                 "size_mib": new_size}
-        status, resp, _ = send_write(body)
-        code = self.record("op", body, status, resp)
+        status, resp, _, ms = send_write(body)
+        code = self.record("op", body, status, resp, ms)
         if status == 200 and isinstance(resp, dict) and resp.get("ok"):
             r = resp["receipt"]
             vol["size"] = r["size_mib"]
@@ -262,8 +349,8 @@ class Worker(threading.Thread):
         host = f"host-w{self.wid}-v{vid}"
         body = {"request_id": self.rid(), "op": "bind",
                 "volume_id": vid, "version": vol["ver"], "host": host}
-        status, resp, _ = send_write(body)
-        self.record("op", body, status, resp)
+        status, resp, _, ms = send_write(body)
+        self.record("op", body, status, resp, ms)
         if status == 200 and isinstance(resp, dict) and resp.get("ok"):
             r = resp["receipt"]
             vol["host"] = r["host"]; vol["ver"] = r["version"]
@@ -281,8 +368,8 @@ class Worker(threading.Thread):
         vid = self._vid_of(vol)
         body = {"request_id": self.rid(), "op": "unbind",
                 "volume_id": vid, "version": vol["ver"]}
-        status, resp, _ = send_write(body)
-        self.record("op", body, status, resp)
+        status, resp, _, ms = send_write(body)
+        self.record("op", body, status, resp, ms)
         if status == 200 and isinstance(resp, dict) and resp.get("ok"):
             r = resp["receipt"]
             vol["host"] = None; vol["ver"] = r["version"]
@@ -300,8 +387,8 @@ class Worker(threading.Thread):
         vid = self._vid_of(vol)
         body = {"request_id": self.rid(), "op": "delete",
                 "volume_id": vid, "version": vol["ver"]}
-        status, resp, _ = send_write(body)
-        self.record("op", body, status, resp)
+        status, resp, _, ms = send_write(body)
+        self.record("op", body, status, resp, ms)
         if status == 200 and isinstance(resp, dict) and resp.get("ok"):
             self.board.pop(vid, None)  # 容量已退回，卷号不复用
         elif outcome_code(status, resp) == "VERSION_CONFLICT":
@@ -313,8 +400,8 @@ class Worker(threading.Thread):
         if not self.history:
             self.do_create(); return
         body, orig_status, orig_resp = self.rng.choice(self.history)
-        status, resp, _ = send_write(body)  # 原样重送：同号同参
-        self.record("resend", body, status, resp)
+        status, resp, _, ms = send_write(body)  # 原样重送：同号同参
+        self.record("resend", body, status, resp, ms)
         bump("resend_sent")
         if status == orig_status and resp == orig_resp:
             bump("resend_ok")
@@ -342,8 +429,8 @@ class Worker(threading.Thread):
             mutated["host"] = str(mutated.get("host", "host")) + "-alt"
         else:  # unbind / delete
             mutated["version"] = int(mutated.get("version", 1)) + 1
-        status, resp, _ = send_write(mutated)
-        code = self.record("conflict_probe", mutated, status, resp)
+        status, resp, _, ms = send_write(mutated)
+        code = self.record("conflict_probe", mutated, status, resp, ms)
         bump("conflict_probes")
         if status == 409 and code == "REQUEST_CONFLICT":
             bump("conflict_expected")
@@ -352,6 +439,8 @@ class Worker(threading.Thread):
         # 启动错峰，避免所有线程同一瞬间完全同构
         time.sleep(self.rng.uniform(0, 0.5))
         while not STOP_EVENT.is_set():
+            if not take_op_slot():
+                return
             try:
                 choices = ["create"] * 4
                 if self.board:
@@ -390,7 +479,16 @@ class Worker(threading.Thread):
 # --------------------------------------------------------------------------- #
 
 class ReportHandler(BaseHTTPRequestHandler):
-    server_version = "StressReport/1.0"
+    server_version = "StressReport/2.0"
+    protocol_version = "HTTP/1.1"
+    timeout = 30
+
+    def setup(self):
+        super().setup()
+        try:
+            self.connection.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        except Exception:
+            pass
 
     def log_message(self, fmt, *args):
         pass  # 压测端日志由监控线程输出，避免刷屏
@@ -402,7 +500,31 @@ class ReportHandler(BaseHTTPRequestHandler):
         self.send_header("Content-Length", str(len(data)))
         self.send_header("Cache-Control", "no-store")
         self.end_headers()
-        self.wfile.write(data)
+        try:
+            self.wfile.write(data)
+        except (BrokenPipeError, ConnectionResetError):
+            self.close_connection = True
+
+    def _stats_snapshot(self):
+        with REPORT_LOCK:
+            return {
+                "sends": REPORT["stats"]["sends"],
+                "ok": REPORT["stats"]["ok"],
+                "business_reject": REPORT["stats"]["business_reject"],
+                "server_error": REPORT["stats"]["server_error"],
+                "transport_error_final": REPORT["stats"]["transport_error_final"],
+                "retries": REPORT["stats"]["retries"],
+                "by_op": dict(REPORT["stats"]["by_op"]),
+                "by_code": dict(REPORT["stats"]["by_code"]),
+                "resend_sent": REPORT["stats"]["resend_sent"],
+                "resend_ok": REPORT["stats"]["resend_ok"],
+                "resend_mismatch": REPORT["stats"]["resend_mismatch"],
+                "conflict_probes": REPORT["stats"]["conflict_probes"],
+                "conflict_expected": REPORT["stats"]["conflict_expected"],
+                "lat_count": REPORT["stats"]["lat_count"],
+                "lat_sum_ms": round(REPORT["stats"]["lat_sum_ms"], 2),
+                "lat_max_ms": REPORT["stats"]["lat_max_ms"],
+            }
 
     def do_GET(self):
         path = self.path.split("?", 1)[0]
@@ -412,25 +534,51 @@ class ReportHandler(BaseHTTPRequestHandler):
                                  "running": REPORT["running"]})
         elif path == "/api/summary":
             with REPORT_LOCK:
-                self.send_json(200, {
-                    "ok": True, "run_id": RUN_ID,
-                    "started_at": REPORT["started_at"],
-                    "duration_sec": DURATION_SEC, "workers": WORKERS,
-                    "running": REPORT["running"],
-                    "stop_requested": REPORT["stop_requested"],
-                    "stats": json.loads(json.dumps(REPORT["stats"])),
-                    "record_count": len(REPORT["records"])})
-        elif path == "/api/report":
+                record_count = len(REPORT["records"])
+                running = REPORT["running"]
+                stop_requested = REPORT["stop_requested"]
+            self.send_json(200, {
+                "ok": True, "run_id": RUN_ID,
+                "started_at": REPORT["started_at"],
+                "duration_sec": DURATION_SEC, "workers": WORKERS,
+                "total_ops": TOTAL_OPS,
+                "running": running,
+                "stop_requested": stop_requested,
+                "stats": self._stats_snapshot(),
+                "record_count": record_count})
+        elif path == "/api/records/compact":
+            # 核对专用紧凑快照：只投影比对必需字段，避免整份 req/resp 大载荷；
+            # 记录发布后不可变，锁内只做浅投影，序列化在锁外完成。
             with REPORT_LOCK:
-                payload = {
-                    "ok": True, "run_id": RUN_ID,
-                    "started_at": REPORT["started_at"],
+                records = [
+                    {"rid": r.get("rid"), "kind": r.get("kind", "op"),
+                     "op": r.get("op"), "status": r.get("status"),
+                     "code": r.get("code"), "fp": r.get("fp"),
+                     "rfp": r.get("rfp")}
+                    for r in REPORT["records"]
+                ]
+                running = REPORT["running"]
+                stop_requested = REPORT["stop_requested"]
+            self.send_json(200, {
+                "ok": True, "run_id": RUN_ID,
+                "started_at": REPORT["started_at"],
+                "duration_sec": DURATION_SEC, "workers": WORKERS,
+                "total_ops": TOTAL_OPS, "pools": POOLS,
+                "running": running, "stop_requested": stop_requested,
+                "stats": self._stats_snapshot(), "records": records})
+        elif path == "/api/report":
+            # 完整回执契约保持不变；浅拷贝引用后在锁外序列化，
+            # 不再用 json 往返在锁内深拷贝（旧实现会阻塞所有记录追加）。
+            with REPORT_LOCK:
+                records = list(REPORT["records"])
+                meta = {
+                    "run_id": RUN_ID, "started_at": REPORT["started_at"],
                     "duration_sec": DURATION_SEC, "workers": WORKERS,
-                    "pools": POOLS, "running": REPORT["running"],
-                    "stop_requested": REPORT["stop_requested"],
-                    "stats": json.loads(json.dumps(REPORT["stats"])),
-                    "records": json.loads(json.dumps(REPORT["records"])),
-                }
+                    "total_ops": TOTAL_OPS, "pools": POOLS,
+                    "running": REPORT["running"],
+                    "stop_requested": REPORT["stop_requested"]}
+            payload = {"ok": True, **meta,
+                       "stats": self._stats_snapshot(), "records": records}
             self.send_json(200, payload)
         else:
             self.send_json(404, {"ok": False, "error": "not found"})

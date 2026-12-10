@@ -220,8 +220,7 @@
       if (nearBottom) els.switchLog.scrollTop = els.switchLog.scrollHeight;
     }
 
-    els.btnSwitchCancel.disabled = !(sw.status === "running" &&
-      ["checking", "resetting", "replaying"].includes(sw.phase));
+    els.btnSwitchCancel.disabled = sw.status !== "running";
     els.btnSwitchStart.disabled = sw.status === "running" || STATUS?.active === "new";
     els.btnSwitchStart.textContent = STATUS?.active === "new"
       ? "当前活动库已是新状态库" : "发起换库（切换到新状态库）";
